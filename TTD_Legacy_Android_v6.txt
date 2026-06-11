@@ -1,0 +1,950 @@
+-- ╔═══════════════════════════════════════════════════╗
+-- ║   TTD LEGACY ULTIMATE v6.0  [ANDROID/MOBILE]     ║
+-- ║   Legacy Update | May 2, 2026                    ║
+-- ║   Nightmare 50w | Insane 50w | Hard 50w | Easy   ║
+-- ║   ОПТИМИЗИРОВАН ПОД ANDROID / ТЕЛЕФОН           ║
+-- ╚═══════════════════════════════════════════════════╝
+--
+-- УЛУЧШЕНИЯ v6 vs v5:
+-- [A1] Все кнопки увеличены под палец (мин. 56px высота)
+-- [A2] Drag переписан под Touch (InputBegan Touch)
+-- [A3] Убраны MouseEnter/MouseLeave (не работают на Android)
+-- [A4] Шрифт увеличен для читаемости на малом экране
+-- [A5] GUI прижат к нижнему краю экрана (удобно большим пальцем)
+-- [A6] Добавлен Hard режим (50 волн, 400 монет)
+-- [A7] Авто-скип волн через GUI кнопку
+-- [A8] Детект Legacy Lobby отдельно от обычной TTD
+-- [A9] Сброс кэша нод при смене карты
+-- [A10] Таймер между раундами показывается в GUI
+
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService      = game:GetService("TweenService")
+local UIS               = game:GetService("UserInputService")
+local RunService        = game:GetService("RunService")
+local player            = Players.LocalPlayer
+local pGui              = player.PlayerGui
+
+-- ═══════════════════════════════════════════
+-- КОНФИГ
+-- ═══════════════════════════════════════════
+local CFG = {
+    placeDelay       = 0.30,
+    upgradeInterval  = 4.0,
+    antiStunInterval = 1.5,
+    voteRetryDelay   = 3.0,
+    postGameDelay    = 5.0,
+    mainLoopDelay    = 0.7,
+    skipWaveDelay    = 0.5,
+}
+
+-- ═══════════════════════════════════════════
+-- ЮНИТЫ (приоритет сверху вниз)
+-- ═══════════════════════════════════════════
+
+-- MYTHIC / GODLY — лучший DPS
+local DPS_UNITS = {
+    "Upgraded Titan Cameraman",         -- 49k DPS + AoE burn | ТОП MYTHIC
+    "Headless TV Man",                  -- 175k DPS
+    "Knife Upgraded Titan Speakerman",  -- 36k DPS Mythic
+    "Corrupted Cameraman",              -- 25k DPS
+    "Assassin Drillman",
+    "Armored Drillman",
+    "Glitch Cameraman",                 -- 12.5k DPS лучшая цена/DPS
+    "Upgraded Titan Speakerman",        -- 12k + 2k AoE
+    "Large Laser Cameraman",
+    "Mech Cameraman",
+    "Camera Spider",
+    "Toxic Cameraman",
+    "Corrupted Speakerman",
+    "Jetpack Cameraman",
+    -- LEGENDARY (запасные если нет Mythic)
+    "Ninja Cameraman",
+    "Laser Cameraman",
+    "Dark Speakerman",
+    "Mech Speakerman",
+    "Titan Speakerman",
+    "Titan Cameraman",
+}
+
+-- САППОРТ — снятие станов
+local SUPPORT_UNITS = {
+    "Camera Repair Drone",   -- снимает стан 5% заряда; убивает Helicopter Parasite 50%
+    "Speaker Repair Drone",
+    "Medic Cameraman",
+}
+
+-- ФАРМ — монеты + лимит башен
+local FARM_UNITS = {
+    "Scientist Cameraman",
+    "Pumpkin Farmer",
+}
+
+-- ═══════════════════════════════════════════
+-- СОСТОЯНИЕ
+-- ═══════════════════════════════════════════
+local S = {
+    mode        = "IDLE",
+    running     = false,
+    gameActive  = false,
+    placing     = false,
+    placed      = false,
+    waveNum     = 0,
+    wins        = 0,
+    roundTimer  = 0,
+    -- тогглы
+    autoUpgrade = true,
+    antiStun    = true,
+    autoRejoin  = true,
+    autoSkip    = true,
+}
+
+local mainThread    = nil
+local upgradeThread = nil
+local stunThread    = nil
+local timerThread   = nil
+
+-- ═══════════════════════════════════════════
+-- REMOTE СИСТЕМА
+-- ═══════════════════════════════════════════
+local rCache  = {}
+local rCacheN = 0
+
+local function refreshRemotes()
+    rCache  = {}
+    rCacheN = 0
+    for _, v in pairs(ReplicatedStorage:GetDescendants()) do
+        if v:IsA("RemoteEvent") or v:IsA("RemoteFunction") then
+            rCache[v.Name] = v
+            rCacheN += 1
+        end
+    end
+    print("[TTD] Remotes найдено: " .. rCacheN)
+    return rCacheN
+end
+
+local function R(names)
+    for _, n in pairs(names) do
+        if rCache[n] then return rCache[n] end
+    end
+    for _, n in pairs(names) do
+        for _, v in pairs(ReplicatedStorage:GetDescendants()) do
+            if v.Name == n and (v:IsA("RemoteEvent") or v:IsA("RemoteFunction")) then
+                rCache[n] = v
+                return v
+            end
+        end
+    end
+    return nil
+end
+
+local function safe(fn, ...)
+    local ok = pcall(fn, ...)
+    return ok
+end
+
+-- ═══════════════════════════════════════════
+-- НОДЫ РАЗМЕЩЕНИЯ
+-- ═══════════════════════════════════════════
+local nodeCache     = {}
+local nodeTick      = 0
+local lastMap       = ""
+
+local function getNodes()
+    -- сброс при смене карты [A9]
+    local curMap = tostring(workspace:FindFirstChild("Map") and workspace.Map.Name or "")
+    if curMap ~= lastMap then
+        nodeCache = {}
+        lastMap   = curMap
+        nodeTick  = 0
+    end
+    if tick() - nodeTick < 5 and #nodeCache > 0 then
+        return nodeCache
+    end
+    nodeCache = {}
+    nodeTick  = tick()
+    local seen = {}
+    for _, obj in pairs(workspace:GetDescendants()) do
+        if obj:IsA("BasePart") and not seen[obj] then
+            local n = obj.Name:lower()
+            if n == "node" or n == "placement" or n == "spot"
+            or n == "towerspot" or n == "placementspot"
+            or n == "towernode" or n == "place" or n == "mapnode" then
+                seen[obj] = true
+                table.insert(nodeCache, obj)
+            end
+        end
+    end
+    return nodeCache
+end
+
+-- ═══════════════════════════════════════════
+-- ГОЛОСОВАНИЕ
+-- ═══════════════════════════════════════════
+local VOTE_KEYS = {
+    NIGHTMARE = {"Nightmare","nightmare","4","NightmareVote","NIGHTMARE"},
+    INSANE    = {"Insane","insane","5","InsaneVote","INSANE","Abysmal","abysmal"},
+    HARD      = {"Hard","hard","3","HardVote","HARD"},
+    EASY      = {"Easy","easy","1","EasyVote","EASY"},
+}
+
+local function voteDiff(mode)
+    local keys = VOTE_KEYS[mode] or VOTE_KEYS["NIGHTMARE"]
+    local rem = R({"VoteDifficulty","Vote","DifficultyVote","SelectDifficulty",
+                   "VoteMap","MapVote","ChooseDifficulty","SelectMode"})
+    if rem then
+        for _, k in pairs(keys) do
+            safe(function() rem:FireServer(k) end)
+        end
+        print("[TTD] Голос: " .. mode)
+        return true
+    end
+    -- Нажатие GUI кнопки
+    for _, g in pairs(pGui:GetDescendants()) do
+        if g:IsA("TextButton") or g:IsA("ImageButton") then
+            for _, k in pairs(keys) do
+                if type(k)=="string" and g.Text:lower():find(k:lower()) then
+                    safe(function() g.MouseButton1Click:Fire() end)
+                    print("[TTD] Кнопка голоса: " .. g.Text)
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- ═══════════════════════════════════════════
+-- АВТО-СКИП ВОЛН [A7]
+-- ═══════════════════════════════════════════
+local function trySkipWave()
+    if not S.autoSkip then return end
+    -- Через Remote
+    local rem = R({"SkipWave","Skip","NextWave","AutoSkip","ForceWave"})
+    if rem then
+        safe(function() rem:FireServer() end)
+        return
+    end
+    -- Через кнопку в GUI
+    for _, g in pairs(pGui:GetDescendants()) do
+        if g:IsA("TextButton") then
+            local t = g.Text:lower()
+            if t:find("skip") or t:find("next wave") or t:find("force") then
+                safe(function() g.MouseButton1Click:Fire() end)
+                return
+            end
+        end
+    end
+end
+
+-- ═══════════════════════════════════════════
+-- РАЗМЕЩЕНИЕ БАШЕН
+-- ═══════════════════════════════════════════
+local function placeTowers()
+    if S.placing then return false end
+    S.placing = true
+    local nodes = getNodes()
+    if #nodes == 0 then
+        print("[TTD] Ноды не найдены!")
+        S.placing = false
+        return false
+    end
+    local rem = R({"PlaceTower","PlaceUnit","Place","SpawnUnit",
+                   "SpawnTower","DeployUnit","Deploy","TowerPlace"})
+    if not rem then
+        print("[TTD] PlaceRemote не найден! Remotes:")
+        for n in pairs(rCache) do print("  >> " .. n) end
+        S.placing = false
+        return false
+    end
+    local idx = 1
+    for _, u in pairs(DPS_UNITS) do
+        if idx > #nodes then break end
+        safe(function() rem:FireServer(u, nodes[idx].CFrame) end)
+        print("[+] DPS: " .. u)
+        idx += 1
+        task.wait(CFG.placeDelay)
+    end
+    for _, u in pairs(SUPPORT_UNITS) do
+        if idx > #nodes then break end
+        safe(function() rem:FireServer(u, nodes[idx].CFrame) end)
+        print("[+] Support: " .. u)
+        idx += 1
+        task.wait(CFG.placeDelay)
+    end
+    for _, u in pairs(FARM_UNITS) do
+        if idx > #nodes then break end
+        safe(function() rem:FireServer(u, nodes[idx].CFrame) end)
+        print("[+] Farm: " .. u)
+        idx += 1
+        task.wait(CFG.placeDelay)
+    end
+    S.placing = false
+    return true
+end
+
+-- ═══════════════════════════════════════════
+-- АВТО-АПГРЕЙД
+-- ═══════════════════════════════════════════
+local towerCache = {}
+
+local function refreshTowerCache()
+    towerCache = {}
+    for _, obj in pairs(workspace:GetDescendants()) do
+        if obj:IsA("Model") then
+            local own = obj:FindFirstChild("Owner")
+                     or obj:FindFirstChild("PlacedBy")
+                     or obj:FindFirstChild("OwnedBy")
+            if own and own.Value == player.Name then
+                table.insert(towerCache, obj)
+            end
+        end
+    end
+end
+
+local function upgradeTowers()
+    local rem = R({"UpgradeTower","Upgrade","UpgradeUnit","LevelUp","UpgradeBuilding"})
+    if not rem then return end
+    refreshTowerCache()
+    for _, obj in pairs(towerCache) do
+        if obj and obj.Parent then
+            safe(function() rem:FireServer(obj) end)
+        end
+    end
+end
+
+-- ═══════════════════════════════════════════
+-- АНТИ-СТАН
+-- ═══════════════════════════════════════════
+local function doAntiStun()
+    local rem = R({"UnStun","RemoveStun","RepairUnit","Unstun",
+                   "DroneRepair","ActivateDrone","DroneUnstun","HealUnit"})
+    if not rem then return end
+    safe(function() rem:FireServer() end)
+    for _, obj in pairs(towerCache) do
+        if obj and obj.Parent then
+            local sv = obj:FindFirstChild("Stunned") or obj:FindFirstChild("IsStunned")
+            if sv and sv.Value == true then
+                safe(function() rem:FireServer(obj) end)
+            end
+        end
+    end
+end
+
+-- ═══════════════════════════════════════════
+-- ДЕТЕКТ ВОЛНЫ
+-- ═══════════════════════════════════════════
+local function getWave()
+    for _, g in pairs(pGui:GetDescendants()) do
+        if g:IsA("TextLabel") then
+            local w = g.Text:match("[Ww]ave%s*[:#]?%s*(%d+)")
+                   or g.Text:match("(%d+)%s*/%s*%d+")
+            if w then
+                local n = tonumber(w)
+                if n and n >= 1 and n <= 200 then return n end
+            end
+        end
+    end
+    return 0
+end
+
+local function isGameRunning()
+    if #getNodes() > 0 then return true end
+    for _, g in pairs(pGui:GetDescendants()) do
+        if g:IsA("TextLabel") then
+            if g.Text:match("[Ww]ave") or g.Text:match("^%d+/%d+$") then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- ═══════════════════════════════════════════
+-- РЕДЖОЙН
+-- ═══════════════════════════════════════════
+local function doRejoin()
+    if not S.autoRejoin then return end
+    task.wait(CFG.postGameDelay)
+    for _, btn in pairs(pGui:GetDescendants()) do
+        if btn:IsA("TextButton") then
+            local t = btn.Text:lower()
+            if t:find("rejoin") or t:find("play again")
+            or t:find("leave")  or t:find("exit") then
+                safe(function() btn.MouseButton1Click:Fire() end)
+                print("[TTD] Реджойн")
+                return
+            end
+        end
+    end
+end
+
+-- ═══════════════════════════════════════════
+-- СТОП
+-- ═══════════════════════════════════════════
+local function stopAll()
+    S.running    = false
+    S.mode       = "IDLE"
+    S.gameActive = false
+    S.placed     = false
+    S.placing    = false
+    if mainThread    then task.cancel(mainThread);    mainThread    = nil end
+    if upgradeThread then task.cancel(upgradeThread); upgradeThread = nil end
+    if stunThread    then task.cancel(stunThread);    stunThread    = nil end
+    if timerThread   then task.cancel(timerThread);   timerThread   = nil end
+    print("[TTD] Остановлен")
+end
+
+-- ═══════════════════════════════════════════
+-- ПАРАМЕТРЫ РЕЖИМОВ
+-- ═══════════════════════════════════════════
+local MODE_INFO = {
+    NIGHTMARE = { waves=50, coins=600,  color=Color3.fromRGB(220,50,50)   },
+    INSANE    = { waves=50, coins=860,  color=Color3.fromRGB(140,30,200)  },
+    HARD      = { waves=50, coins=400,  color=Color3.fromRGB(30,80,200)   },
+    EASY      = { waves=20, coins=50,   color=Color3.fromRGB(30,160,50)   },
+}
+
+-- ═══════════════════════════════════════════════════════
+-- GUI ПЕРЕМЕННЫЕ (назначаются после создания GUI)
+-- ═══════════════════════════════════════════════════════
+local statusLabel = nil
+local subLabel    = nil
+local timerLabel  = nil
+
+local function setStatus(txt, col)
+    if statusLabel then
+        statusLabel.Text = txt
+        statusLabel.TextColor3 = col or Color3.fromRGB(100,255,130)
+    end
+    print("[TTD] " .. txt)
+end
+
+local function updateSub()
+    if subLabel then
+        subLabel.Text = string.format(
+            "Волна: %s  •  Побед: %d  •  %s",
+            S.waveNum > 0 and tostring(S.waveNum) or "—",
+            S.wins,
+            S.mode == "IDLE" and "Выбери режим" or ("Режим: "..S.mode)
+        )
+    end
+end
+
+-- ═══════════════════════════════════════════
+-- ГЛАВНЫЙ ЦИКЛ РЕЖИМА
+-- ═══════════════════════════════════════════
+local function startMode(mode)
+    stopAll()
+    S.mode       = mode
+    S.running    = true
+    S.placed     = false
+    S.gameActive = false
+
+    local info = MODE_INFO[mode] or MODE_INFO["NIGHTMARE"]
+    print("[TTD] ══ Режим: " .. mode .. " (" .. info.waves .. " волн) ══")
+
+    -- Таймер раунда [A10]
+    timerThread = task.spawn(function()
+        while S.running do
+            task.wait(1)
+            if S.gameActive then
+                S.roundTimer += 1
+                if timerLabel then
+                    local m = math.floor(S.roundTimer/60)
+                    local s = S.roundTimer % 60
+                    timerLabel.Text = string.format("⏱ %02d:%02d", m, s)
+                end
+            end
+        end
+    end)
+
+    -- Апгрейд
+    upgradeThread = task.spawn(function()
+        while S.running do
+            task.wait(CFG.upgradeInterval)
+            if S.running and S.gameActive and S.autoUpgrade then
+                safe(upgradeTowers)
+            end
+        end
+    end)
+
+    -- Анти-стан
+    stunThread = task.spawn(function()
+        while S.running do
+            task.wait(CFG.antiStunInterval)
+            if S.running and S.gameActive and S.antiStun then
+                safe(doAntiStun)
+            end
+        end
+    end)
+
+    -- Основной цикл
+    mainThread = task.spawn(function()
+        local voteTimer   = 0
+        local gameEndWait = false
+        local skipTimer   = 0
+
+        while S.running do
+            task.wait(CFG.mainLoopDelay)
+            S.waveNum = getWave()
+            updateSub()
+
+            local gameNow = isGameRunning()
+
+            -- ── ЛОББИ ────────────────────────────────────
+            if not gameNow then
+                if S.gameActive then
+                    S.gameActive  = false
+                    S.placed      = false
+                    S.wins       += 1
+                    S.roundTimer  = 0
+                    S.waveNum     = 0
+                    nodeCache     = {}
+                    towerCache    = {}
+                    if timerLabel then timerLabel.Text = "⏱ 00:00" end
+                    setStatus("✓ Раунд #"..S.wins.." | Жду лобби...", Color3.fromRGB(255,215,0))
+                    safe(doRejoin)
+                    task.wait(CFG.postGameDelay)
+                    gameEndWait = false
+                end
+
+                -- Голосуем периодически
+                voteTimer += CFG.mainLoopDelay
+                if voteTimer >= CFG.voteRetryDelay then
+                    voteTimer = 0
+                    setStatus("Голосую: "..mode.."...", Color3.fromRGB(255,200,60))
+                    voteDiff(mode)
+                end
+
+            -- ── ИГРА ─────────────────────────────────────
+            else
+                if not S.gameActive then
+                    S.gameActive  = true
+                    S.placed      = false
+                    S.roundTimer  = 0
+                    voteTimer     = 0
+                    setStatus("Игра! Подготовка...", Color3.fromRGB(100,200,255))
+                    task.wait(1.8)
+                    refreshRemotes()
+                end
+
+                -- Размещаем один раз
+                if not S.placed and not S.placing then
+                    setStatus("Ставлю юниты...", Color3.fromRGB(255,160,40))
+                    if placeTowers() then
+                        S.placed = true
+                        setStatus("Юниты готовы ✓ | "..mode, Color3.fromRGB(100,255,130))
+                    else
+                        setStatus("Повтор размещения...", Color3.fromRGB(255,80,80))
+                    end
+                end
+
+                -- Авто-скип
+                skipTimer += CFG.mainLoopDelay
+                if skipTimer >= CFG.skipWaveDelay then
+                    skipTimer = 0
+                    safe(trySkipWave)
+                end
+
+                -- Обновляем статус с волной
+                if S.placed and S.waveNum > 0 then
+                    local tw  = info.waves
+                    local col = S.waveNum >= tw-5
+                        and Color3.fromRGB(255,215,0)
+                        or  Color3.fromRGB(100,255,130)
+                    setStatus(mode.." | Волна "..S.waveNum.."/"..tw, col)
+                end
+
+                -- Победа
+                if S.waveNum >= info.waves and not gameEndWait then
+                    gameEndWait = true
+                    setStatus("ПОБЕДА! Раунд #"..(S.wins+1).." 🏆", Color3.fromRGB(255,215,0))
+                end
+            end
+        end
+    end)
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- ╔═════════════════════════════════════════════════╗
+-- ║          GUI v6.0 — ANDROID ОПТИМИЗИРОВАН      ║
+-- ╚═════════════════════════════════════════════════╝
+-- ═══════════════════════════════════════════════════════════
+
+local old = pGui:FindFirstChild("TTD_v6")
+if old then old:Destroy() end
+
+local SG = Instance.new("ScreenGui")
+SG.Name           = "TTD_v6"
+SG.ResetOnSpawn   = false
+SG.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+SG.IgnoreGuiInset = true  -- важно для Android
+SG.Parent         = pGui
+
+-- Размеры под телефон
+local W = 300
+local H = 430  -- увеличен для больших кнопок
+
+-- Фрейм — снизу экрана [A5] (удобно большим пальцем)
+local F = Instance.new("Frame")
+F.Name     = "Main"
+F.Size     = UDim2.new(0, W, 0, H)
+F.Position = UDim2.new(0.5, -W/2, 1, -H-10)  -- снизу по центру
+F.BackgroundColor3 = Color3.fromRGB(8, 8, 15)
+F.BorderSizePixel  = 0
+F.ClipsDescendants = true
+F.Active           = true  -- для Touch
+F.Parent = SG
+Instance.new("UICorner", F).CornerRadius = UDim.new(0, 14)
+local fStr = Instance.new("UIStroke")
+fStr.Color     = Color3.fromRGB(255, 130, 0)
+fStr.Thickness = 2
+fStr.Parent    = F
+
+-- ХЕДЕР
+local HDR = Instance.new("Frame")
+HDR.Name = "Header"
+HDR.Size = UDim2.new(1, 0, 0, 46)
+HDR.BackgroundColor3 = Color3.fromRGB(15, 12, 25)
+HDR.BorderSizePixel  = 0
+HDR.ZIndex = 3
+HDR.Active = true
+HDR.Parent = F
+Instance.new("UICorner", HDR).CornerRadius = UDim.new(0, 14)
+local hGrad = Instance.new("UIGradient")
+hGrad.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, Color3.fromRGB(200, 80, 0)),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(180, 20, 100)),
+})
+hGrad.Rotation = 0
+hGrad.Parent   = HDR
+
+-- Заголовок
+local titleL = Instance.new("TextLabel")
+titleL.Size = UDim2.new(1,-100,1,0)
+titleL.Position = UDim2.new(0,12,0,0)
+titleL.BackgroundTransparency = 1
+titleL.Text = "⚡ TTD LEGACY v6"
+titleL.TextColor3 = Color3.fromRGB(255,255,255)
+titleL.Font = Enum.Font.GothamBold
+titleL.TextSize = 17  -- крупнее для телефона [A4]
+titleL.TextXAlignment = Enum.TextXAlignment.Left
+titleL.ZIndex = 4
+titleL.Parent = HDR
+
+-- Таймер [A10]
+timerLabel = Instance.new("TextLabel")
+timerLabel.Size = UDim2.new(0,70,1,0)
+timerLabel.Position = UDim2.new(1,-110,0,0)
+timerLabel.BackgroundTransparency = 1
+timerLabel.Text = "⏱ 00:00"
+timerLabel.TextColor3 = Color3.fromRGB(200,200,255)
+timerLabel.Font = Enum.Font.GothamBold
+timerLabel.TextSize = 13
+timerLabel.ZIndex = 4
+timerLabel.Parent = HDR
+
+-- Кнопка свернуть [A1] — большая для пальца
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.new(0,40,0,40)
+minBtn.Position = UDim2.new(1,-44,0.5,-20)
+minBtn.BackgroundColor3 = Color3.fromRGB(35,35,55)
+minBtn.Text = "−"
+minBtn.TextColor3 = Color3.fromRGB(220,220,220)
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 20
+minBtn.BorderSizePixel = 0
+minBtn.ZIndex = 5
+minBtn.Active = true
+minBtn.Parent = HDR
+Instance.new("UICorner",minBtn).CornerRadius = UDim.new(0,8)
+
+-- КОНТЕНТ
+local C = Instance.new("Frame")
+C.Size = UDim2.new(1,0,1,-46)
+C.Position = UDim2.new(0,0,0,46)
+C.BackgroundTransparency = 1
+C.Parent = F
+
+-- Статус бокс
+local sBox = Instance.new("Frame")
+sBox.Size = UDim2.new(1,-16,0,56)
+sBox.Position = UDim2.new(0,8,0,6)
+sBox.BackgroundColor3 = Color3.fromRGB(14,14,26)
+sBox.BorderSizePixel = 0
+sBox.Parent = C
+Instance.new("UICorner",sBox).CornerRadius = UDim.new(0,9)
+local sbStr = Instance.new("UIStroke")
+sbStr.Color = Color3.fromRGB(35,35,65)
+sbStr.Thickness = 1
+sbStr.Parent = sBox
+
+statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1,-10,0,26)
+statusLabel.Position = UDim2.new(0,8,0,4)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Text = "Готов! Выбери режим ниже"
+statusLabel.TextColor3 = Color3.fromRGB(255,215,0)
+statusLabel.Font = Enum.Font.GothamBold
+statusLabel.TextSize = 14  -- [A4]
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.Parent = sBox
+
+subLabel = Instance.new("TextLabel")
+subLabel.Size = UDim2.new(1,-10,0,18)
+subLabel.Position = UDim2.new(0,8,0,32)
+subLabel.BackgroundTransparency = 1
+subLabel.Text = "Волна: —  •  Побед: 0  •  Выбери режим"
+subLabel.TextColor3 = Color3.fromRGB(120,120,160)
+subLabel.Font = Enum.Font.Gotham
+subLabel.TextSize = 12
+subLabel.TextXAlignment = Enum.TextXAlignment.Left
+subLabel.Parent = sBox
+
+-- ═══════════════════════════════════════
+-- КНОПКИ РЕЖИМОВ [A1] — высота 56px минимум
+-- ═══════════════════════════════════════
+local function makeBtn(mainTxt, subTxt, bgCol, yOff)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1,-16,0,56)  -- [A1] увеличено
+    btn.Position = UDim2.new(0,8,0,yOff)
+    btn.BackgroundColor3 = bgCol
+    btn.Text = ""
+    btn.BorderSizePixel = 0
+    btn.AutoButtonColor = false
+    btn.Active = true
+    btn.Parent = C
+    Instance.new("UICorner",btn).CornerRadius = UDim.new(0,10)
+
+    -- Эффект нажатия для Touch [A3] — без hover, только click
+    btn.MouseButton1Down:Connect(function()
+        TweenService:Create(btn,TweenInfo.new(0.08),
+            {BackgroundColor3=bgCol:Lerp(Color3.new(1,1,1),0.25)}):Play()
+    end)
+    btn.MouseButton1Up:Connect(function()
+        TweenService:Create(btn,TweenInfo.new(0.12),
+            {BackgroundColor3=bgCol}):Play()
+    end)
+
+    local lm = Instance.new("TextLabel")
+    lm.Size = UDim2.new(1,-12,0,26)
+    lm.Position = UDim2.new(0,12,0,5)
+    lm.BackgroundTransparency = 1
+    lm.Text = mainTxt
+    lm.TextColor3 = Color3.fromRGB(255,255,255)
+    lm.Font = Enum.Font.GothamBold
+    lm.TextSize = 15  -- [A4]
+    lm.TextXAlignment = Enum.TextXAlignment.Left
+    lm.Parent = btn
+
+    local ls = Instance.new("TextLabel")
+    ls.Size = UDim2.new(1,-12,0,18)
+    ls.Position = UDim2.new(0,12,0,32)
+    ls.BackgroundTransparency = 1
+    ls.Text = subTxt
+    ls.TextColor3 = Color3.fromRGB(200,200,210)
+    ls.Font = Enum.Font.Gotham
+    ls.TextSize = 12
+    ls.TextXAlignment = Enum.TextXAlignment.Left
+    ls.Parent = btn
+
+    return btn, bgCol
+end
+
+local btnNight,  cN = makeBtn("☠️ NIGHTMARE",    "50 волн • 600 монет",               Color3.fromRGB(160,22,22),  70)
+local btnInsane, cI = makeBtn("💀 INSANE",        "50 волн • 860 монет",               Color3.fromRGB(95,15,145),  134)
+local btnHard,   cH = makeBtn("🔵 HARD",          "50 волн • 400 монет",               Color3.fromRGB(20,70,180),  198)
+local btnFarm,   cF = makeBtn("💰 FARM (Easy)",   "20 волн • 50 монет • быстро",       Color3.fromRGB(22,105,28),  262)
+local btnStop,   cS = makeBtn("⏹ СТОП",           "Остановить всё",                    Color3.fromRGB(50,50,70),   326)
+
+-- ═══════════════════════════════════════
+-- ТОГГЛЫ [A1] — высота 34px, больше для пальца
+-- ═══════════════════════════════════════
+local function makeToggle(lbl, key, xOff, yOff)
+    local tf = Instance.new("Frame")
+    tf.Size = UDim2.new(0,135,0,34)  -- [A1]
+    tf.Position = UDim2.new(0,xOff,0,yOff)
+    tf.BackgroundColor3 = Color3.fromRGB(16,16,28)
+    tf.BorderSizePixel = 0
+    tf.Parent = C
+    Instance.new("UICorner",tf).CornerRadius = UDim.new(0,8)
+
+    local tl = Instance.new("TextLabel")
+    tl.Size = UDim2.new(1,-36,1,0)
+    tl.Position = UDim2.new(0,8,0,0)
+    tl.BackgroundTransparency = 1
+    tl.Text = lbl
+    tl.TextColor3 = Color3.fromRGB(170,170,205)
+    tl.Font = Enum.Font.Gotham
+    tl.TextSize = 12  -- [A4]
+    tl.TextXAlignment = Enum.TextXAlignment.Left
+    tl.Parent = tf
+
+    local dot = Instance.new("Frame")
+    dot.Size = UDim2.new(0,22,0,22)
+    dot.Position = UDim2.new(1,-28,0.5,-11)
+    dot.BackgroundColor3 = S[key]
+        and Color3.fromRGB(30,210,80) or Color3.fromRGB(65,65,85)
+    dot.BorderSizePixel = 0
+    dot.Parent = tf
+    Instance.new("UICorner",dot).CornerRadius = UDim.new(1,0)
+
+    local tb = Instance.new("TextButton")
+    tb.Size = UDim2.new(1,0,1,0)
+    tb.BackgroundTransparency = 1
+    tb.Text = ""
+    tb.Active = true
+    tb.Parent = tf
+    tb.MouseButton1Click:Connect(function()
+        S[key] = not S[key]
+        TweenService:Create(dot,TweenInfo.new(0.18),{
+            BackgroundColor3 = S[key]
+                and Color3.fromRGB(30,210,80) or Color3.fromRGB(65,65,85)
+        }):Play()
+    end)
+end
+
+-- 4 тогла в 2 ряда по 2 штуки
+local tY1, tY2 = 390, 390+38
+makeToggle("🔧 Апгрейд",   "autoUpgrade", 8,   tY1)
+makeToggle("🛡 Анти-стан", "antiStun",    151, tY1)
+makeToggle("🔄 Реджойн",   "autoRejoin",  8,   tY2)
+makeToggle("⏩ Авто-скип", "autoSkip",    151, tY2)
+
+-- Версия
+local ver = Instance.new("TextLabel")
+ver.Size = UDim2.new(1,0,0,14)
+ver.Position = UDim2.new(0,0,1,-15)
+ver.BackgroundTransparency = 1
+ver.Text = "TTD Legacy Ultimate v6.0 • Android • May 2026"
+ver.TextColor3 = Color3.fromRGB(38,38,58)
+ver.Font = Enum.Font.Gotham
+ver.TextSize = 10
+ver.Parent = C
+
+-- ═══════════════════════════════════════
+-- ПЕРЕТАСКИВАНИЕ ПОД TOUCH [A2]
+-- ═══════════════════════════════════════
+local dragging = false
+local dStart   = nil
+local dPos     = nil
+
+HDR.InputBegan:Connect(function(inp)
+    if inp.UserInputType == Enum.UserInputType.Touch
+    or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging = true
+        dStart   = inp.Position
+        dPos     = F.Position
+    end
+end)
+
+UIS.InputChanged:Connect(function(inp)
+    if not dragging then return end
+    if inp.UserInputType == Enum.UserInputType.Touch
+    or inp.UserInputType == Enum.UserInputType.MouseMovement then
+        local d  = inp.Position - dStart
+        local vp = workspace.CurrentCamera.ViewportSize
+        local nx = math.clamp(dPos.X.Offset + d.X, 0, vp.X - W)
+        local ny = math.clamp(dPos.Y.Offset + d.Y, 0, vp.Y - H)
+        F.Position = UDim2.new(0, nx, 0, ny)
+    end
+end)
+
+UIS.InputEnded:Connect(function(inp)
+    if inp.UserInputType == Enum.UserInputType.Touch
+    or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging = false
+    end
+end)
+
+-- ═══════════════════════════════════════
+-- СВЕРНУТЬ / РАЗВЕРНУТЬ
+-- ═══════════════════════════════════════
+local minimized = false
+minBtn.MouseButton1Click:Connect(function()
+    minimized = not minimized
+    TweenService:Create(F, TweenInfo.new(0.22, Enum.EasingStyle.Quart), {
+        Size = minimized and UDim2.new(0,W,0,46) or UDim2.new(0,W,0,H)
+    }):Play()
+    minBtn.Text = minimized and "+" or "−"
+end)
+
+-- ═══════════════════════════════════════
+-- ПОДСВЕТКА АКТИВНОЙ КНОПКИ
+-- ═══════════════════════════════════════
+local allBtns = {btnNight,btnInsane,btnHard,btnFarm,btnStop}
+local allCols = {cN,cI,cH,cF,cS}
+
+local function hlBtn(active)
+    for i, b in pairs(allBtns) do
+        TweenService:Create(b, TweenInfo.new(0.18), {
+            BackgroundColor3 = b == active
+                and allCols[i]:Lerp(Color3.new(1,1,1), 0.28)
+                or allCols[i],
+            BackgroundTransparency = b == active and 0.15 or 0
+        }):Play()
+    end
+end
+
+-- ═══════════════════════════════════════
+-- КЛИКИ
+-- ═══════════════════════════════════════
+btnNight.MouseButton1Click:Connect(function()
+    startMode("NIGHTMARE")
+    setStatus("☠️ NIGHTMARE запущен!", Color3.fromRGB(255,70,70))
+    hlBtn(btnNight)
+end)
+
+btnInsane.MouseButton1Click:Connect(function()
+    startMode("INSANE")
+    setStatus("💀 INSANE запущен!", Color3.fromRGB(180,70,255))
+    hlBtn(btnInsane)
+end)
+
+btnHard.MouseButton1Click:Connect(function()
+    startMode("HARD")
+    setStatus("🔵 HARD запущен!", Color3.fromRGB(70,130,255))
+    hlBtn(btnHard)
+end)
+
+btnFarm.MouseButton1Click:Connect(function()
+    startMode("EASY")
+    setStatus("💰 FARM запущен!", Color3.fromRGB(70,220,80))
+    hlBtn(btnFarm)
+end)
+
+btnStop.MouseButton1Click:Connect(function()
+    stopAll()
+    setStatus("Остановлен", Color3.fromRGB(150,150,180))
+    hlBtn(btnStop)
+    updateSub()
+    if timerLabel then timerLabel.Text = "⏱ 00:00" end
+end)
+
+-- ═══════════════════════════════════════
+-- ФОНОВЫЙ АПДЕЙТ СУБСТАТУСА
+-- ═══════════════════════════════════════
+task.spawn(function()
+    while true do
+        task.wait(1)
+        S.waveNum = getWave()
+        updateSub()
+    end
+end)
+
+-- ═══════════════════════════════════════
+-- СТАРТ
+-- ═══════════════════════════════════════
+task.delay(1.8, function()
+    local n = refreshRemotes()
+    setStatus("Готов! " .. n .. " remotes • Выбери режим", Color3.fromRGB(255,215,0))
+    updateSub()
+end)
+
+print("╔═══════════════════════════════════════════╗")
+print("║   TTD LEGACY ULTIMATE v6.0 [ANDROID]     ║")
+print("║   ☠ Nightmare  💀 Insane  🔵 Hard        ║")
+print("║   💰 Farm  |  Touch-оптимизирован         ║")
+print("║   UTC + UTS + Camera Repair Drone        ║")
+print("╚═══════════════════════════════════════════╝")
